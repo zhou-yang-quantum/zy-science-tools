@@ -61,23 +61,48 @@ def _build_curves(
     s: pd.DataFrame,
     x_c: float,
     nu: float,
+    subtract_yc: bool = False,
+    BKT_scaling: bool = False,
+    a: Optional[float] = None,
+    BKT_scaling_v2: bool = False,
+    b: Optional[float] = None,
     ) -> Dict[int, Tuple[np.ndarray, np.ndarray]]:
     """
     For each L, return arrays (x_L, y_L) where:
       x_L = (x - x_c) * L**(1/nu)
       y_L = y
+      If subtract_yc=True, y_L = y - y(0) with y(0) interpolated on x_L.
+      If BKT_scaling=True, x_L = (x - x_c) * (log(L/a))**2.
+      If BKT_scaling_v2=True, x_L = exp(-1/sqrt(|x-x_c|)) * L**(1/b).
     Sorted by x for stable interpolation.
     """
     curves = {}
     for L, g in s.groupby("L"):
         x_raw = g["x"].to_numpy(dtype=float)
         y = g["y"].to_numpy(dtype=float)
-        x = (x_raw - x_c) * (float(L) ** (1.0/nu))
+        if BKT_scaling_v2:
+            keep = x_raw < x_c
+            x_raw = x_raw[keep]
+            y = y[keep]
+            delta = np.abs(x_raw - x_c)
+            factor = np.where(delta > 0.0, np.exp(-1.0 / np.sqrt(delta)), 0.0)
+            x = factor * (float(L) ** (1.0 / b))
+        elif BKT_scaling:
+            x = (x_raw - x_c) * (np.log(float(L) / float(a)) ** 2)
+        else:
+            x = (x_raw - x_c) * (float(L) ** (1.0/nu))
         mask = np.isfinite(x) & np.isfinite(y)
         x, y = x[mask], y[mask]
         if x.size >= 2:  # need at least 2 for interpolation
             order = np.argsort(x)
-            curves[L] = (x[order], y[order])
+            x_sorted = x[order]
+            y_sorted = y[order]
+            if subtract_yc:
+                if not (0.0 >= x_sorted[0] and 0.0 <= x_sorted[-1]):
+                    continue
+                y0 = float(np.interp(0.0, x_sorted, y_sorted))
+                y_sorted = y_sorted - y0
+            curves[L] = (x_sorted, y_sorted)
     return curves
 
 
@@ -85,6 +110,11 @@ def _collapse_score(
     s: pd.DataFrame,
     x_c: float,
     nu: float,
+    subtract_yc: bool = False,
+    BKT_scaling: bool = False,
+    a: Optional[float] = None,
+    BKT_scaling_v2: bool = False,
+    b: Optional[float] = None,
 ) -> float:
     """
     Appendix A-style dispersion:
@@ -92,13 +122,31 @@ def _collapse_score(
       2) union of all x's (unique)
       3) at each x, interpolate y_d(x) for all d where x lies in [xmin_d,xmax_d]
       4) add pooled variance over available curves
+    If subtract_yc=True, uses f(x)=y(x)-y(0) per curve (y(0) via interpolation).
     Lower is better.
     """
     # Parameter constraints
-    if not (nu > 0):
+    if BKT_scaling and BKT_scaling_v2:
+        return np.inf
+    if BKT_scaling_v2:
+        if not (b is not None and b > 0):
+            return np.inf
+    elif BKT_scaling:
+        if not (a is not None and a > 0):
+            return np.inf
+    elif not (nu > 0):
         return np.inf
 
-    curves = _build_curves(s, x_c, nu)
+    curves = _build_curves(
+        s,
+        x_c,
+        nu,
+        subtract_yc=subtract_yc,
+        BKT_scaling=BKT_scaling,
+        a=a,
+        BKT_scaling_v2=BKT_scaling_v2,
+        b=b,
+    )
     if len(curves) < 2:
         return np.inf
 
@@ -139,6 +187,9 @@ def fit_scaling_collapse_general(
     L_col: str,
     y_col: str,
     round_L: bool = True,
+    subtract_yc: bool = False,
+    BKT_scaling: bool = False,
+    BKT_scaling_v2: bool = False,
 
     # Plotting toggle
     make_plot: bool = True,
@@ -146,6 +197,8 @@ def fit_scaling_collapse_general(
     # Bounds (x_c near 0.1 by default; tune as needed)
     x_c_bounds: Tuple[float, float] = (0.01, 0.20),
     nu_bounds: Tuple[float, float] = (0.1, 10.0),
+    a_bounds: Tuple[float, float] = (0.01, 100.0),
+    b_bounds: Tuple[float, float] = (0.1, 10.0),
     # Search hyperparams
     n_starts: int = 64,
     n_iters_local: int = 200,
@@ -158,6 +211,10 @@ def fit_scaling_collapse_general(
     """
     General scaling collapse for y(x,L) with the ansatz:
         y ≈ f( (x - x_c) L^{1/nu} )
+    If BKT_scaling=True:
+        y ≈ f( (x - x_c) (log(L/a))^2 )
+    If BKT_scaling_v2=True:
+        y ≈ f( exp(-1/sqrt(|x-x_c|)) L^{1/b} ), using only data with x < x_c.
 
     Minimizes Appendix-A style dispersion (pooled variance of curves) to estimate
     parameters. Returns (params, collapsed_table, (fig, ax)). If make_plot=False, (fig, ax) = (None, None).
@@ -166,16 +223,23 @@ def fit_scaling_collapse_general(
       data: DataFrame with the columns for x, L, y.
       x_col, L_col, y_col: Column names to use (required).
       round_L: Round L to nearest integer (recommended for code distance).
+      subtract_yc: If True, score/plot f(x_scaled)=y(x_scaled)-y(0) per L.
       *_bounds: Parameter bounds.
       n_starts: Random restarts for coarse search.
       n_iters_local: Local refinement iterations.
       seed: RNG seed for reproducibility.
 
     Returns:
-      params: dict with keys 'x_c','nu','score'.
-      collapsed: DataFrame with columns ['L','x_raw','x_scaled','y'] where x_scaled=(x-x_c)L^{1/nu}
+      params: dict with keys ('x_c','nu','score'), ('x_c','a','score') for BKT scaling,
+        or ('x_c','b','score') for BKT_scaling_v2.
+      collapsed: DataFrame with columns ['L','x_raw','x_scaled','y'] where
+        x_scaled=(x-x_c)L^{1/nu}, x_scaled=(x-x_c)(log(L/a))^2 for BKT scaling,
+        or x_scaled=exp(-1/sqrt(|x-x_c|))L^{1/b} for BKT_scaling_v2.
+        If subtract_yc=True, 'y' is f(x_scaled)=y(x_scaled)-y(0) per L, and 'y_raw' is included.
       (fig, ax): matplotlib Figure/Axes with the collapse plot (points only, turbo colormap).
     """
+    if BKT_scaling and BKT_scaling_v2:
+        raise ValueError("BKT_scaling and BKT_scaling_v2 cannot both be True.")
     s = _ensure_generic(data, x_col=x_col, L_col=L_col, y_col=y_col, round_L=round_L)
 
     rng = np.random.default_rng(seed)
@@ -184,29 +248,83 @@ def fit_scaling_collapse_general(
     best = None
     for _ in range(n_starts):
         x_c0 = _random_in_bounds(rng, *x_c_bounds)
-        nu0  = _random_in_bounds(rng, *nu_bounds)
-        score0 = _collapse_score(s, x_c0, nu0)
-        if best is None or score0 < best["score"]:
-            best = {"x_c": x_c0, "nu": nu0, "score": score0}
+        if BKT_scaling_v2:
+            b0 = _random_in_bounds(rng, *b_bounds)
+            score0 = _collapse_score(
+                s, x_c0, nu=1.0, subtract_yc=subtract_yc, BKT_scaling_v2=True, b=b0
+            )
+            if best is None or score0 < best["score"]:
+                best = {"x_c": x_c0, "b": b0, "score": score0}
+        elif BKT_scaling:
+            a0 = _random_in_bounds(rng, *a_bounds)
+            score0 = _collapse_score(
+                s, x_c0, nu=1.0, subtract_yc=subtract_yc, BKT_scaling=True, a=a0
+            )
+            if best is None or score0 < best["score"]:
+                best = {"x_c": x_c0, "a": a0, "score": score0}
+        else:
+            nu0  = _random_in_bounds(rng, *nu_bounds)
+            score0 = _collapse_score(s, x_c0, nu0, subtract_yc=subtract_yc)
+            if best is None or score0 < best["score"]:
+                best = {"x_c": x_c0, "nu": nu0, "score": score0}
 
     if best is None:
         raise ValueError("Failed to generate any starting points for collapse search.")
 
     # --- Simple local refinement (pattern search / shrink steps) ---
-    steps = {
-        "x_c":  0.25 * (x_c_bounds[1] - x_c_bounds[0]),
-        "nu":   0.25 * (nu_bounds[1]  - nu_bounds[0]),
-    }
-    names = ["x_c","nu"]
+    if BKT_scaling_v2:
+        steps = {
+            "x_c": 0.25 * (x_c_bounds[1] - x_c_bounds[0]),
+            "b": 0.25 * (b_bounds[1] - b_bounds[0]),
+        }
+        names = ["x_c", "b"]
+    elif BKT_scaling:
+        steps = {
+            "x_c": 0.25 * (x_c_bounds[1] - x_c_bounds[0]),
+            "a": 0.25 * (a_bounds[1] - a_bounds[0]),
+        }
+        names = ["x_c", "a"]
+    else:
+        steps = {
+            "x_c":  0.25 * (x_c_bounds[1] - x_c_bounds[0]),
+            "nu":   0.25 * (nu_bounds[1]  - nu_bounds[0]),
+        }
+        names = ["x_c","nu"]
     for _ in range(n_iters_local):
         improved = False
         for name in names:
             for direction in (+1, -1):
                 trial = best.copy()
                 step = steps[name] * direction
-                lo, hi = (x_c_bounds if name=="x_c" else nu_bounds)
+                if name == "x_c":
+                    lo, hi = x_c_bounds
+                elif name == "b":
+                    lo, hi = b_bounds
+                elif name == "a":
+                    lo, hi = a_bounds
+                else:
+                    lo, hi = nu_bounds
                 trial[name] = np.clip(trial[name] + step, lo, hi)
-                score = _collapse_score(s, trial["x_c"], trial["nu"])
+                if BKT_scaling_v2:
+                    score = _collapse_score(
+                        s,
+                        trial["x_c"],
+                        nu=1.0,
+                        subtract_yc=subtract_yc,
+                        BKT_scaling_v2=True,
+                        b=trial["b"],
+                    )
+                elif BKT_scaling:
+                    score = _collapse_score(
+                        s,
+                        trial["x_c"],
+                        nu=1.0,
+                        subtract_yc=subtract_yc,
+                        BKT_scaling=True,
+                        a=trial["a"],
+                    )
+                else:
+                    score = _collapse_score(s, trial["x_c"], trial["nu"], subtract_yc=subtract_yc)
                 if score + 1e-14 < best["score"]:
                     trial["score"] = score
                     best = trial
@@ -220,7 +338,15 @@ def fit_scaling_collapse_general(
                 break
 
     # Final collapsed coordinates for plotting
-    x_scaled = (s["x"] - best["x_c"]) * (s["L"].astype(float) ** (1.0 / best["nu"]))
+    if BKT_scaling_v2:
+        s = s[s["x"] < best["x_c"]]
+        delta = np.abs(s["x"] - best["x_c"])
+        factor = np.where(delta > 0.0, np.exp(-1.0 / np.sqrt(delta)), 0.0)
+        x_scaled = factor * (s["L"].astype(float) ** (1.0 / best["b"]))
+    elif BKT_scaling:
+        x_scaled = (s["x"] - best["x_c"]) * (np.log(s["L"].astype(float) / best["a"]) ** 2)
+    else:
+        x_scaled = (s["x"] - best["x_c"]) * (s["L"].astype(float) ** (1.0 / best["nu"]))
 
     collapsed = pd.DataFrame({
         "L": s["L"].values,
@@ -229,12 +355,39 @@ def fit_scaling_collapse_general(
         "y": s["y"].values,
     }).dropna()
 
+    if subtract_yc:
+        curves = _build_curves(
+            s,
+            best["x_c"],
+            best.get("nu", 1.0),
+            subtract_yc=True,
+            BKT_scaling=BKT_scaling,
+            a=best.get("a"),
+            BKT_scaling_v2=BKT_scaling_v2,
+            b=best.get("b"),
+        )
+        collapsed["y_raw"] = collapsed["y"].values
+        collapsed["curve"] = collapsed["L"].map(curves)
+        collapsed = collapsed.dropna(subset=["curve"])
+        def _interp_curve(row):
+            x_d, y_d = row["curve"]
+            if row["x_scaled"] < x_d[0] or row["x_scaled"] > x_d[-1]:
+                return np.nan
+            return float(np.interp(row["x_scaled"], x_d, y_d))
+        collapsed["y"] = collapsed.apply(_interp_curve, axis=1)
+        collapsed = collapsed.dropna(subset=["y"]).drop(columns=["curve"])
+
     # --- Plot: points only, turbo colormap ---
     if make_plot:
         if xlabel is None:
-            xlabel = r"$(x-x_c)\,L^{1/\nu}$"
+            if BKT_scaling:
+                xlabel = r"$(x-x_c)\,(\log(L/a))^2$"
+            elif BKT_scaling_v2:
+                xlabel = r"$\exp(-1/\sqrt{|x-x_c|})\,L^{1/b}$"
+            else:
+                xlabel = r"$(x-x_c)\,L^{1/\nu}$"
         if ylabel is None:
-            ylabel = y_col
+            ylabel = f"{y_col}-{y_col}(x_c)" if subtract_yc else y_col
         if title is None:
             title = f"Scaling collapse of {y_col}, x={x_col}"
         fig, ax = plt.subplots(figsize=(7.5, 5.0))
@@ -262,9 +415,13 @@ def fit_scaling_collapse_general(
     else:
         fig, ax = (None, None)
 
-    return {"x_c": float(best["x_c"]),
-            "nu": float(best["nu"]),
-            "score": float(best["score"])}, collapsed, (fig, ax)
+    if BKT_scaling_v2:
+        params = {"x_c": float(best["x_c"]), "b": float(best["b"]), "score": float(best["score"])}
+    elif BKT_scaling:
+        params = {"x_c": float(best["x_c"]), "a": float(best["a"]), "score": float(best["score"])}
+    else:
+        params = {"x_c": float(best["x_c"]), "nu": float(best["nu"]), "score": float(best["score"])}
+    return params, collapsed, (fig, ax)
 
 
 def bootstrap_confints(
@@ -337,6 +494,7 @@ def plot_raw_curves(
     y_col: str,
     round_L: bool = True,
     ste_col: Optional[str] = None,
+    line: bool = False,
     xlabel: Optional[str] = None,
     ylabel: Optional[str] = None,
     title: Optional[str] = None,
@@ -345,6 +503,7 @@ def plot_raw_curves(
     Plot y vs x for each L without performing a scaling collapse, using the same
     turbo color scheme as fit_scaling_collapse_general for visual comparison.
     If ste_col is provided, error bars with that standard error are drawn.
+    If line is True, plot with lines instead of scatter points.
     """
     extras = {"ste": ste_col} if ste_col is not None else None
     s = _ensure_generic(
@@ -363,14 +522,22 @@ def plot_raw_curves(
 
     for i, L in enumerate(L_vals):
         g = s[s["L"] == L].sort_values("x")
-        ax.scatter(
-            g["x"].to_numpy(),
-            g["y"].to_numpy(),
-            s=18,
-            color=cmap(i),
-            label=f"L={L}",
-            edgecolors="none",
-        )
+        if line:
+            ax.plot(
+                g["x"].to_numpy(),
+                g["y"].to_numpy(),
+                color=cmap(i),
+                label=f"L={L}",
+            )
+        else:
+            ax.scatter(
+                g["x"].to_numpy(),
+                g["y"].to_numpy(),
+                s=18,
+                color=cmap(i),
+                label=f"L={L}",
+                edgecolors="none",
+            )
         if has_errors:
             yerr = g["ste"].to_numpy()
             mask = np.isfinite(yerr)
@@ -400,3 +567,152 @@ def plot_raw_curves(
     ax.legend(title="L", ncols=2, fontsize="small")
     fig.tight_layout()
     return fig, ax
+
+
+def pairwise_fit(
+    data: pd.DataFrame,
+    *,
+    x_col: str,
+    L_col: str,
+    y_col: str,
+    round_L: bool = True,
+    subtract_yc: bool = False,
+    BKT_scaling: bool = False,
+    BKT_scaling_v2: bool = False,
+    make_plot: bool = True,
+    x_c_bounds: Tuple[float, float] = (0.01, 0.20),
+    nu_bounds: Tuple[float, float] = (0.1, 10.0),
+    a_bounds: Tuple[float, float] = (0.01, 100.0),
+    b_bounds: Tuple[float, float] = (0.1, 10.0),
+    n_starts: int = 64,
+    n_iters_local: int = 200,
+    seed: Optional[int] = 0,
+    xlabel: Optional[str] = None,
+    nu_ylabel: Optional[str] = None,
+    xc_ylabel: Optional[str] = None,
+    nu_title: Optional[str] = None,
+    xc_title: Optional[str] = None,
+    info: Optional[str] = None,
+) -> Tuple[pd.DataFrame, Dict[str, Tuple[float, float]], Tuple[object, object], Tuple[object, object]]:
+    """
+    Pairwise scaling collapse across all (L1, L2) pairs.
+    Returns (results_df, extrema, (fig_nu, ax_nu), (fig_xc, ax_xc)).
+    results_df columns: L1, L2, L_geom, nu, x_c, score (or a, x_c, score for BKT scaling,
+    or b, x_c, score for BKT_scaling_v2, which fits only data with x < x_c).
+    extrema: {"nu": (min, max), "x_c": (min, max)} or {"a": (min, max), "x_c": (min, max)}
+    or {"b": (min, max), "x_c": (min, max)}.
+    """
+    if BKT_scaling and BKT_scaling_v2:
+        raise ValueError("BKT_scaling and BKT_scaling_v2 cannot both be True.")
+    s = _ensure_generic(data, x_col=x_col, L_col=L_col, y_col=y_col, round_L=round_L)
+    unique_L = sorted(int(v) for v in s["L"].unique())
+
+    rows = []
+    for i, L1 in enumerate(unique_L):
+        for L2 in unique_L[i + 1:]:
+            pair = s[s["L"].isin([L1, L2])]
+            params, _, _ = fit_scaling_collapse_general(
+                pair,
+                x_col="x",
+                L_col="L",
+                y_col="y",
+                round_L=False,
+                subtract_yc=subtract_yc,
+                BKT_scaling=BKT_scaling,
+                BKT_scaling_v2=BKT_scaling_v2,
+                make_plot=False,
+                x_c_bounds=x_c_bounds,
+                nu_bounds=nu_bounds,
+                a_bounds=a_bounds,
+                b_bounds=b_bounds,
+                n_starts=n_starts,
+                n_iters_local=n_iters_local,
+                seed=seed,
+            )
+            L_geom = float(np.sqrt(L1 * L2))
+            row = {
+                "L1": L1,
+                "L2": L2,
+                "L_geom": L_geom,
+                "x_c": params["x_c"],
+                "score": params["score"],
+            }
+            if BKT_scaling_v2:
+                row["b"] = params["b"]
+            elif BKT_scaling:
+                row["a"] = params["a"]
+            else:
+                row["nu"] = params["nu"]
+            rows.append(row)
+
+    results = pd.DataFrame(rows)
+    if results.empty:
+        raise ValueError("No pairwise fits were produced; check L values and data coverage.")
+
+    if BKT_scaling_v2:
+        extrema = {
+            "b": (float(results["b"].min()), float(results["b"].max())),
+            "x_c": (float(results["x_c"].min()), float(results["x_c"].max())),
+        }
+    elif BKT_scaling:
+        extrema = {
+            "a": (float(results["a"].min()), float(results["a"].max())),
+            "x_c": (float(results["x_c"].min()), float(results["x_c"].max())),
+        }
+    else:
+        extrema = {
+            "nu": (float(results["nu"].min()), float(results["nu"].max())),
+            "x_c": (float(results["x_c"].min()), float(results["x_c"].max())),
+        }
+
+    if make_plot:
+        if xlabel is None:
+            xlabel = r"$\sqrt{L_1 L_2}$"
+        if nu_ylabel is None:
+            if BKT_scaling_v2:
+                nu_ylabel = r"$b$"
+            elif BKT_scaling:
+                nu_ylabel = r"$a$"
+            else:
+                nu_ylabel = r"$\nu$"
+        if xc_ylabel is None:
+            xc_ylabel = r"$x_c$"
+        if nu_title is None:
+            if BKT_scaling_v2:
+                nu_title = r"Pairwise $b$ vs $\sqrt{L_1 L_2}$"
+            elif BKT_scaling:
+                nu_title = r"Pairwise $a$ vs $\sqrt{L_1 L_2}$"
+            else:
+                nu_title = r"Pairwise $\nu$ vs $\sqrt{L_1 L_2}$"
+        if xc_title is None:
+            xc_title = r"Pairwise $x_c$ vs $\sqrt{L_1 L_2}$"
+        if info:
+            nu_title = f"{nu_title} ({info})"
+            xc_title = f"{xc_title} ({info})"
+
+        fig_nu, ax_nu = plt.subplots(figsize=(7.0, 4.5))
+        if BKT_scaling_v2:
+            y_nu = results["b"]
+        elif BKT_scaling:
+            y_nu = results["a"]
+        else:
+            y_nu = results["nu"]
+        ax_nu.scatter(results["L_geom"], y_nu, s=22, color="#1f77b4", edgecolors="none")
+        ax_nu.set_xlabel(xlabel)
+        ax_nu.set_ylabel(nu_ylabel)
+        ax_nu.set_title(nu_title)
+        ax_nu.grid(True, which="both", linestyle="--", alpha=0.4)
+        fig_nu.tight_layout()
+
+        fig_xc, ax_xc = plt.subplots(figsize=(7.0, 4.5))
+        ax_xc.scatter(results["L_geom"], results["x_c"], s=22, color="#d62728", edgecolors="none")
+        ax_xc.set_xlabel(xlabel)
+        ax_xc.set_ylabel(xc_ylabel)
+        ax_xc.set_title(xc_title)
+        ax_xc.grid(True, which="both", linestyle="--", alpha=0.4)
+        fig_xc.tight_layout()
+    else:
+        fig_nu, ax_nu = (None, None)
+        fig_xc, ax_xc = (None, None)
+
+    return results, extrema, (fig_nu, ax_nu), (fig_xc, ax_xc)
