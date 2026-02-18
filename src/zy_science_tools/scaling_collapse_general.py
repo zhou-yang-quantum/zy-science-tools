@@ -425,7 +425,7 @@ def fit_scaling_collapse_general(
         x_scaled=(x-x_c)L^{1/nu}, x_scaled=(x-x_c)(log(L/a))^2 for BKT scaling,
         or x_scaled=exp(-1/sqrt(|x-x_c|))L^{1/b} for BKT_scaling_v2.
         If subtract_yc=True, 'y' is f(x_scaled)=y(x_scaled)-y(0) per L, and 'y_raw' is included.
-      (fig, ax): matplotlib Figure/Axes with the collapse plot (points only, turbo colormap).
+      (fig, ax): matplotlib Figure/Axes with the collapse plot (points only, viridis colormap).
     """
     if BKT_scaling and BKT_scaling_v2:
         raise ValueError("BKT_scaling and BKT_scaling_v2 cannot both be True.")
@@ -546,12 +546,15 @@ def fit_scaling_collapse_general(
     else:
         x_scaled = (s["x"] - best["x_c"]) * (s["L"].astype(float) ** (1.0 / best["nu"]))
 
-    collapsed = pd.DataFrame({
+    collapsed_data = {
         "L": s["L"].values,
         "x_raw": s["x"].values,
         "x_scaled": x_scaled.to_numpy(dtype=float),
         "y": s["y"].values,
-    }).dropna()
+    }
+    if "ste" in s.columns:
+        collapsed_data["ste"] = s["ste"].values
+    collapsed = pd.DataFrame(collapsed_data).dropna(subset=["L", "x_raw", "x_scaled", "y"])
 
     if subtract_yc:
         curves = _build_curves(
@@ -575,7 +578,7 @@ def fit_scaling_collapse_general(
         collapsed["y"] = collapsed.apply(_interp_curve, axis=1)
         collapsed = collapsed.dropna(subset=["y"]).drop(columns=["curve"])
 
-    # --- Plot: points only, turbo colormap ---
+    # --- Plot: points only, viridis colormap ---
     if make_plot:
         if xlabel is None:
             if BKT_scaling:
@@ -590,7 +593,8 @@ def fit_scaling_collapse_general(
             title = f"Scaling collapse of {y_col}, x={x_col}"
         fig, ax = plt.subplots(figsize=(7.5, 5.0))
         L_vals = sorted(int(v) for v in collapsed["L"].unique())
-        cmap = plt.get_cmap("turbo", len(L_vals))
+        cmap = plt.get_cmap("viridis", len(L_vals))
+        has_errors = ste_col is not None and "ste" in collapsed.columns
         for i, L in enumerate(L_vals):
             g = collapsed[collapsed["L"] == L].sort_values("x_scaled")
             ax.scatter(
@@ -600,6 +604,20 @@ def fit_scaling_collapse_general(
                 label=f"L={L}",
                 edgecolors="none"
             )
+            if has_errors:
+                yerr = g["ste"].to_numpy(dtype=float)
+                mask = np.isfinite(yerr) & (yerr >= 0.0)
+                if np.any(mask):
+                    ax.errorbar(
+                        g["x_scaled"].to_numpy()[mask],
+                        g["y"].to_numpy()[mask],
+                        yerr=yerr[mask],
+                        fmt="none",
+                        ecolor=cmap(i),
+                        elinewidth=1.0,
+                        capsize=2.0,
+                        alpha=0.8,
+                    )
         ax.set_xlabel(xlabel)
         ax.set_ylabel(ylabel)
         ax.set_title(title)
@@ -714,7 +732,7 @@ def plot_raw_curves(
 ) -> Tuple[plt.Figure, plt.Axes]:
     """
     Plot y vs x for each L without performing a scaling collapse, using the same
-    turbo color scheme as fit_scaling_collapse_general for visual comparison.
+    viridis color scheme as fit_scaling_collapse_general for visual comparison.
     If ste_col is provided, error bars with that standard error are drawn.
     If line is True, plot with lines instead of scatter points.
     """
@@ -730,7 +748,7 @@ def plot_raw_curves(
 
     fig, ax = plt.subplots(figsize=(7.5, 5.0))
     L_vals = sorted(int(v) for v in s["L"].unique())
-    cmap = plt.get_cmap("turbo", max(len(L_vals), 1))
+    cmap = plt.get_cmap("viridis", max(len(L_vals), 1))
     has_errors = ste_col is not None and "ste" in s
 
     for i, L in enumerate(L_vals):
