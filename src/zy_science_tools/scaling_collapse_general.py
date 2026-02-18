@@ -176,6 +176,192 @@ def _random_in_bounds(rng, low, high):
     return low + (high - low) * rng.random()
 
 
+def _resolve_ste_column(data: pd.DataFrame, ste_col: Optional[str]) -> Optional[str]:
+    """
+    Resolve which column to use as standard error.
+    If ste_col is None, auto-detect using the keyword 'ste' (case-insensitive).
+    """
+    if ste_col is not None:
+        if ste_col not in data.columns:
+            raise KeyError(f"Missing required column '{ste_col}' for 'ste'.")
+        return ste_col
+
+    cols = list(data.columns)
+    if "ste" in cols:
+        return "ste"
+    for c in cols:
+        if "ste" in c.lower():
+            return c
+    return None
+
+
+def _build_curves_with_errors(
+    s: pd.DataFrame,
+    x_c: float,
+    nu: float,
+    *,
+    ste_key: str,
+    subtract_yc: bool = False,
+    BKT_scaling: bool = False,
+    a: Optional[float] = None,
+    BKT_scaling_v2: bool = False,
+    b: Optional[float] = None,
+) -> Dict[int, Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """
+    Build scaled curves with errors: (x_scaled, y_scaled, dy).
+    """
+    curves = {}
+    for L, g in s.groupby("L"):
+        x_raw = g["x"].to_numpy(dtype=float)
+        y = g["y"].to_numpy(dtype=float)
+        dy = g[ste_key].to_numpy(dtype=float)
+        if BKT_scaling_v2:
+            keep = x_raw < x_c
+            x_raw = x_raw[keep]
+            y = y[keep]
+            dy = dy[keep]
+            delta = np.abs(x_raw - x_c)
+            factor = np.where(delta > 0.0, np.exp(-1.0 / np.sqrt(delta)), 0.0)
+            x = factor * (float(L) ** (1.0 / b))
+        elif BKT_scaling:
+            x = (x_raw - x_c) * (np.log(float(L) / float(a)) ** 2)
+        else:
+            x = (x_raw - x_c) * (float(L) ** (1.0 / nu))
+
+        mask = (
+            np.isfinite(x)
+            & np.isfinite(y)
+            & np.isfinite(dy)
+            & (dy > 0.0)
+        )
+        x, y, dy = x[mask], y[mask], dy[mask]
+        if x.size >= 2:
+            order = np.argsort(x)
+            x_sorted = x[order]
+            y_sorted = y[order]
+            dy_sorted = dy[order]
+            if subtract_yc:
+                if not (0.0 >= x_sorted[0] and 0.0 <= x_sorted[-1]):
+                    continue
+                y0 = float(np.interp(0.0, x_sorted, y_sorted))
+                y_sorted = y_sorted - y0
+            curves[L] = (x_sorted, y_sorted, dy_sorted)
+    return curves
+
+
+def _collapse_quality(
+    s: pd.DataFrame,
+    x_c: float,
+    nu: float,
+    *,
+    ste_key: str,
+    subtract_yc: bool = False,
+    BKT_scaling: bool = False,
+    a: Optional[float] = None,
+    BKT_scaling_v2: bool = False,
+    b: Optional[float] = None,
+) -> float:
+    """
+    pyfssa quality (first equation):
+      S = (1/N) * sum_ij (y_ij - Y_ij)^2 / (dy_ij^2 + dY_ij^2)
+    dY_ij is computed from the covariance of the local weighted linear fit.
+    """
+    curves = _build_curves_with_errors(
+        s,
+        x_c,
+        nu,
+        ste_key=ste_key,
+        subtract_yc=subtract_yc,
+        BKT_scaling=BKT_scaling,
+        a=a,
+        BKT_scaling_v2=BKT_scaling_v2,
+        b=b,
+    )
+    if len(curves) < 2:
+        return np.nan
+
+    total = 0.0
+    n_terms = 0
+
+    for L_i, (x_i, y_i, dy_i) in curves.items():
+        for j in range(x_i.size):
+            x0 = float(x_i[j])
+            y0 = float(y_i[j])
+            dy0 = float(dy_i[j])
+            if not (np.isfinite(dy0) and dy0 > 0.0 and np.isfinite(y0)):
+                continue
+
+            xs = []
+            ys = []
+            dys = []
+            for L_k, (x_k, y_k, dy_k) in curves.items():
+                if L_k == L_i:
+                    continue
+                n_k = x_k.size
+                if n_k < 2 or x0 < x_k[0] or x0 > x_k[-1]:
+                    continue
+                idx = int(np.searchsorted(x_k, x0, side="left"))
+                if idx <= 0:
+                    j0, j1 = 0, 1
+                elif idx >= n_k:
+                    j0, j1 = n_k - 2, n_k - 1
+                elif x_k[idx] == x0 and idx + 1 < n_k:
+                    j0, j1 = idx, idx + 1
+                else:
+                    j0, j1 = idx - 1, idx
+                xs.extend([float(x_k[j0]), float(x_k[j1])])
+                ys.extend([float(y_k[j0]), float(y_k[j1])])
+                dys.extend([float(dy_k[j0]), float(dy_k[j1])])
+
+            if len(xs) < 2:
+                continue
+
+            xs_arr = np.asarray(xs, dtype=float)
+            ys_arr = np.asarray(ys, dtype=float)
+            dys_arr = np.asarray(dys, dtype=float)
+            mask = np.isfinite(xs_arr) & np.isfinite(ys_arr) & np.isfinite(dys_arr) & (dys_arr > 0.0)
+            xs_arr = xs_arr[mask]
+            ys_arr = ys_arr[mask]
+            dys_arr = dys_arr[mask]
+            if xs_arr.size < 2:
+                continue
+
+            w = 1.0 / (dys_arr ** 2)
+            K = np.sum(w)
+            Kx = np.sum(w * xs_arr)
+            Ky = np.sum(w * ys_arr)
+            Kxx = np.sum(w * xs_arr * xs_arr)
+            Kxy = np.sum(w * xs_arr * ys_arr)
+            Delta = K * Kxx - Kx * Kx
+            if not (np.isfinite(Delta) and Delta > 0.0):
+                continue
+
+            m_hat = (K * Kxy - Kx * Ky) / Delta
+            b_hat = (Kxx * Ky - Kx * Kxy) / Delta
+            Y0 = m_hat * x0 + b_hat
+            if not np.isfinite(Y0):
+                continue
+
+            # Covariance of weighted linear-fit parameters:
+            # var(m)=K/Delta, var(b)=Kxx/Delta, cov(b,m)=-Kx/Delta
+            var_m = K / Delta
+            var_b = Kxx / Delta
+            cov_bm = -Kx / Delta
+            dY2 = (x0 * x0) * var_m + 2.0 * x0 * cov_bm + var_b
+            if dY2 < 0.0:
+                dY2 = 0.0
+            denom = (dy0 ** 2) + dY2
+            if not (np.isfinite(denom) and denom > 0.0):
+                continue
+
+            total += ((y0 - Y0) ** 2) / denom
+            n_terms += 1
+
+    if n_terms == 0:
+        return np.nan
+    return total / n_terms
+
+
 # -------------------------
 # Public API
 # -------------------------
@@ -188,6 +374,7 @@ def fit_scaling_collapse_general(
     y_col: str,
     round_L: bool = True,
     subtract_yc: bool = False,
+    ste_col: Optional[str] = None,
     BKT_scaling: bool = False,
     BKT_scaling_v2: bool = False,
 
@@ -224,6 +411,8 @@ def fit_scaling_collapse_general(
       x_col, L_col, y_col: Column names to use (required).
       round_L: Round L to nearest integer (recommended for code distance).
       subtract_yc: If True, score/plot f(x_scaled)=y(x_scaled)-y(0) per L.
+      ste_col: Optional standard-error column for computing pyfssa-style quality.
+        If None, auto-detects a column whose name contains 'ste' (case-insensitive).
       *_bounds: Parameter bounds.
       n_starts: Random restarts for coarse search.
       n_iters_local: Local refinement iterations.
@@ -240,7 +429,16 @@ def fit_scaling_collapse_general(
     """
     if BKT_scaling and BKT_scaling_v2:
         raise ValueError("BKT_scaling and BKT_scaling_v2 cannot both be True.")
-    s = _ensure_generic(data, x_col=x_col, L_col=L_col, y_col=y_col, round_L=round_L)
+    ste_source_col = _resolve_ste_column(data, ste_col)
+    extras = {"ste": ste_source_col} if ste_source_col is not None else None
+    s = _ensure_generic(
+        data,
+        x_col=x_col,
+        L_col=L_col,
+        y_col=y_col,
+        round_L=round_L,
+        extra_cols=extras,
+    )
 
     rng = np.random.default_rng(seed)
 
@@ -421,6 +619,21 @@ def fit_scaling_collapse_general(
         params = {"x_c": float(best["x_c"]), "a": float(best["a"]), "score": float(best["score"])}
     else:
         params = {"x_c": float(best["x_c"]), "nu": float(best["nu"]), "score": float(best["score"])}
+
+    if "ste" in s.columns:
+        quality = _collapse_quality(
+            s,
+            best["x_c"],
+            best.get("nu", 1.0),
+            ste_key="ste",
+            subtract_yc=subtract_yc,
+            BKT_scaling=BKT_scaling,
+            a=best.get("a"),
+            BKT_scaling_v2=BKT_scaling_v2,
+            b=best.get("b"),
+        )
+        if np.isfinite(quality):
+            params["quality"] = float(quality)
     return params, collapsed, (fig, ax)
 
 
