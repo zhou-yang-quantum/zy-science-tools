@@ -818,6 +818,7 @@ def pairwise_fit(
     n_starts: int = 64,
     n_iters_local: int = 200,
     seed: Optional[int] = 0,
+    inverse_L_geom_xaxis: bool = True,
     xlabel: Optional[str] = None,
     nu_ylabel: Optional[str] = None,
     xc_ylabel: Optional[str] = None,
@@ -830,6 +831,8 @@ def pairwise_fit(
     Returns (results_df, extrema, (fig_nu, ax_nu), (fig_xc, ax_xc)).
     results_df columns: L1, L2, L_geom, nu, x_c, score (or a, x_c, score for BKT scaling,
     or b, x_c, score for BKT_scaling_v2, which fits only data with x < x_c).
+    Plots use 1/sqrt(L1*L2) on the x-axis by default; set inverse_L_geom_xaxis=False
+    to plot against sqrt(L1*L2) instead.
     extrema: {"nu": (min, max), "x_c": (min, max)} or {"a": (min, max), "x_c": (min, max)}
     or {"b": (min, max), "x_c": (min, max)}.
     """
@@ -897,8 +900,11 @@ def pairwise_fit(
         }
 
     if make_plot:
+        x_plot = 1.0 / results["L_geom"] if inverse_L_geom_xaxis else results["L_geom"]
+        xaxis_label = r"$1/\sqrt{L_1 L_2}$" if inverse_L_geom_xaxis else r"$\sqrt{L_1 L_2}$"
+        xaxis_title_label = "1/L" if inverse_L_geom_xaxis else r"$\sqrt{L_1 L_2}$"
         if xlabel is None:
-            xlabel = r"$\sqrt{L_1 L_2}$"
+            xlabel = xaxis_label
         if nu_ylabel is None:
             if BKT_scaling_v2:
                 nu_ylabel = r"$b$"
@@ -910,13 +916,13 @@ def pairwise_fit(
             xc_ylabel = r"$x_c$"
         if nu_title is None:
             if BKT_scaling_v2:
-                nu_title = r"Pairwise $b$ vs $\sqrt{L_1 L_2}$"
+                nu_title = rf"Pairwise $b$ vs {xaxis_title_label}"
             elif BKT_scaling:
-                nu_title = r"Pairwise $a$ vs $\sqrt{L_1 L_2}$"
+                nu_title = rf"Pairwise $a$ vs {xaxis_title_label}"
             else:
-                nu_title = r"Pairwise $\nu$ vs $\sqrt{L_1 L_2}$"
+                nu_title = rf"Pairwise $\nu$ vs {xaxis_title_label}"
         if xc_title is None:
-            xc_title = r"Pairwise $x_c$ vs $\sqrt{L_1 L_2}$"
+            xc_title = rf"Pairwise $x_c$ vs {xaxis_title_label}"
         if info:
             nu_title = f"{nu_title} ({info})"
             xc_title = f"{xc_title} ({info})"
@@ -928,18 +934,20 @@ def pairwise_fit(
             y_nu = results["a"]
         else:
             y_nu = results["nu"]
-        ax_nu.scatter(results["L_geom"], y_nu, s=22, color="#1f77b4", edgecolors="none")
+        ax_nu.scatter(x_plot, y_nu, s=22, color="#1f77b4", edgecolors="none")
         ax_nu.set_xlabel(xlabel)
         ax_nu.set_ylabel(nu_ylabel)
         ax_nu.set_title(nu_title)
+        ax_nu.set_xlim(left=0.0)
         ax_nu.grid(True, which="both", linestyle="--", alpha=0.4)
         fig_nu.tight_layout()
 
         fig_xc, ax_xc = plt.subplots(figsize=(7.0, 4.5))
-        ax_xc.scatter(results["L_geom"], results["x_c"], s=22, color="#d62728", edgecolors="none")
+        ax_xc.scatter(x_plot, results["x_c"], s=22, color="#d62728", edgecolors="none")
         ax_xc.set_xlabel(xlabel)
         ax_xc.set_ylabel(xc_ylabel)
         ax_xc.set_title(xc_title)
+        ax_xc.set_xlim(left=0.0)
         ax_xc.grid(True, which="both", linestyle="--", alpha=0.4)
         fig_xc.tight_layout()
     else:
