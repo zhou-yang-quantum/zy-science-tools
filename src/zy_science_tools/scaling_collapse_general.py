@@ -1,9 +1,10 @@
 
 from __future__ import annotations
-from typing import Dict, Tuple, Optional
+from typing import Dict, Tuple, Optional, Callable
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
+from scipy import optimize as spo
 
 __all__ = ["fit_scaling_collapse_general", "plot_raw_curves"]
 
@@ -170,6 +171,70 @@ def _collapse_score(
     if total_df == 0:
         return np.inf
     return total_ss / total_df  # pooled variance
+
+
+def _collapse_score_details(
+    s: pd.DataFrame,
+    x_c: float,
+    nu: float,
+    subtract_yc: bool = False,
+    BKT_scaling: bool = False,
+    a: Optional[float] = None,
+    BKT_scaling_v2: bool = False,
+    b: Optional[float] = None,
+) -> Dict[str, float]:
+    """
+    Return pooled-dispersion objective and supporting statistics.
+    """
+    if BKT_scaling and BKT_scaling_v2:
+        return {"objective": np.inf, "stat_total": np.inf, "n_terms": 0.0, "kind": "dispersion"}
+    if BKT_scaling_v2:
+        if not (b is not None and b > 0):
+            return {"objective": np.inf, "stat_total": np.inf, "n_terms": 0.0, "kind": "dispersion"}
+    elif BKT_scaling:
+        if not (a is not None and a > 0):
+            return {"objective": np.inf, "stat_total": np.inf, "n_terms": 0.0, "kind": "dispersion"}
+    elif not (nu > 0):
+        return {"objective": np.inf, "stat_total": np.inf, "n_terms": 0.0, "kind": "dispersion"}
+
+    curves = _build_curves(
+        s,
+        x_c,
+        nu,
+        subtract_yc=subtract_yc,
+        BKT_scaling=BKT_scaling,
+        a=a,
+        BKT_scaling_v2=BKT_scaling_v2,
+        b=b,
+    )
+    if len(curves) < 2:
+        return {"objective": np.inf, "stat_total": np.inf, "n_terms": 0.0, "kind": "dispersion"}
+
+    xs_union = np.unique(np.concatenate([x for (x, _) in curves.values() if x.size >= 2]))
+    total_ss = 0.0
+    total_df = 0
+
+    for x0 in xs_union:
+        vals = []
+        for (x_d, y_d) in curves.values():
+            if x0 >= x_d[0] and x0 <= x_d[-1]:
+                y = np.interp(x0, x_d, y_d)
+                if np.isfinite(y):
+                    vals.append(y)
+        if len(vals) >= 2:
+            vals = np.asarray(vals, dtype=float)
+            m = vals.mean()
+            total_ss += np.sum((vals - m) ** 2)
+            total_df += (len(vals) - 1)
+
+    if total_df == 0:
+        return {"objective": np.inf, "stat_total": np.inf, "n_terms": 0.0, "kind": "dispersion"}
+    return {
+        "objective": total_ss / total_df,
+        "stat_total": total_ss,
+        "n_terms": float(total_df),
+        "kind": "dispersion",
+    }
 
 
 def _random_in_bounds(rng, low, high):
@@ -362,6 +427,310 @@ def _collapse_quality(
     return total / n_terms
 
 
+def _collapse_quality_details(
+    s: pd.DataFrame,
+    x_c: float,
+    nu: float,
+    *,
+    ste_key: str,
+    subtract_yc: bool = False,
+    BKT_scaling: bool = False,
+    a: Optional[float] = None,
+    BKT_scaling_v2: bool = False,
+    b: Optional[float] = None,
+) -> Dict[str, float]:
+    """
+    Return pyfssa-like weighted quality and supporting statistics.
+    """
+    curves = _build_curves_with_errors(
+        s,
+        x_c,
+        nu,
+        ste_key=ste_key,
+        subtract_yc=subtract_yc,
+        BKT_scaling=BKT_scaling,
+        a=a,
+        BKT_scaling_v2=BKT_scaling_v2,
+        b=b,
+    )
+    if len(curves) < 2:
+        return {"objective": np.inf, "stat_total": np.inf, "n_terms": 0.0, "kind": "quality"}
+
+    per_curve_scores = []
+    total = 0.0
+    n_terms = 0
+
+    for L_i, (x_i, y_i, dy_i) in curves.items():
+        curve_total = 0.0
+        curve_terms = 0
+        for j in range(x_i.size):
+            x0 = float(x_i[j])
+            y0 = float(y_i[j])
+            dy0 = float(dy_i[j])
+            if not (np.isfinite(dy0) and dy0 > 0.0 and np.isfinite(y0)):
+                continue
+
+            xs = []
+            ys = []
+            dys = []
+            for L_k, (x_k, y_k, dy_k) in curves.items():
+                if L_k == L_i:
+                    continue
+                n_k = x_k.size
+                if n_k < 2 or x0 < x_k[0] or x0 > x_k[-1]:
+                    continue
+                idx = int(np.searchsorted(x_k, x0, side="left"))
+                if idx <= 0:
+                    j0, j1 = 0, 1
+                elif idx >= n_k:
+                    j0, j1 = n_k - 2, n_k - 1
+                elif x_k[idx] == x0 and idx + 1 < n_k:
+                    j0, j1 = idx, idx + 1
+                else:
+                    j0, j1 = idx - 1, idx
+                xs.extend([float(x_k[j0]), float(x_k[j1])])
+                ys.extend([float(y_k[j0]), float(y_k[j1])])
+                dys.extend([float(dy_k[j0]), float(dy_k[j1])])
+
+            if len(xs) < 2:
+                continue
+
+            xs_arr = np.asarray(xs, dtype=float)
+            ys_arr = np.asarray(ys, dtype=float)
+            dys_arr = np.asarray(dys, dtype=float)
+            mask = np.isfinite(xs_arr) & np.isfinite(ys_arr) & np.isfinite(dys_arr) & (dys_arr > 0.0)
+            xs_arr = xs_arr[mask]
+            ys_arr = ys_arr[mask]
+            dys_arr = dys_arr[mask]
+            if xs_arr.size < 2:
+                continue
+
+            w = 1.0 / (dys_arr ** 2)
+            K = np.sum(w)
+            Kx = np.sum(w * xs_arr)
+            Ky = np.sum(w * ys_arr)
+            Kxx = np.sum(w * xs_arr * xs_arr)
+            Kxy = np.sum(w * xs_arr * ys_arr)
+            Delta = K * Kxx - Kx * Kx
+            if not (np.isfinite(Delta) and Delta > 0.0):
+                continue
+
+            m_hat = (K * Kxy - Kx * Ky) / Delta
+            b_hat = (Kxx * Ky - Kx * Kxy) / Delta
+            Y0 = m_hat * x0 + b_hat
+            if not np.isfinite(Y0):
+                continue
+
+            var_m = K / Delta
+            var_b = Kxx / Delta
+            cov_bm = -Kx / Delta
+            dY2 = (x0 * x0) * var_m + 2.0 * x0 * cov_bm + var_b
+            if dY2 < 0.0:
+                dY2 = 0.0
+            denom = (dy0 ** 2) + dY2
+            if not (np.isfinite(denom) and denom > 0.0):
+                continue
+
+            term = ((y0 - Y0) ** 2) / denom
+            curve_total += term
+            curve_terms += 1
+
+        if curve_terms > 0:
+            per_curve_scores.append(curve_total / curve_terms)
+            total += curve_total
+            n_terms += curve_terms
+
+    if not per_curve_scores:
+        return {"objective": np.inf, "stat_total": np.inf, "n_terms": 0.0, "kind": "quality"}
+    return {
+        "objective": float(np.mean(per_curve_scores)),
+        "stat_total": float(total),
+        "n_terms": float(n_terms),
+        "kind": "quality",
+    }
+
+
+def _make_objective_evaluator(
+    s: pd.DataFrame,
+    *,
+    objective: str,
+    ste_key: Optional[str],
+    subtract_yc: bool,
+    BKT_scaling: bool,
+    BKT_scaling_v2: bool,
+) -> Callable[[float, float, Optional[float], Optional[float]], Dict[str, float]]:
+    def evaluate(x_c: float, nu: float, a: Optional[float] = None, b: Optional[float] = None) -> Dict[str, float]:
+        if objective == "quality":
+            if ste_key is None:
+                return {"objective": np.inf, "stat_total": np.inf, "n_terms": 0.0, "kind": "quality"}
+            return _collapse_quality_details(
+                s,
+                x_c,
+                nu,
+                ste_key=ste_key,
+                subtract_yc=subtract_yc,
+                BKT_scaling=BKT_scaling,
+                a=a,
+                BKT_scaling_v2=BKT_scaling_v2,
+                b=b,
+            )
+        return _collapse_score_details(
+            s,
+            x_c,
+            nu,
+            subtract_yc=subtract_yc,
+            BKT_scaling=BKT_scaling,
+            a=a,
+            BKT_scaling_v2=BKT_scaling_v2,
+            b=b,
+        )
+    return evaluate
+
+
+def _resolve_objective_name(objective: str, ste_key: Optional[str]) -> str:
+    objective_norm = objective.lower()
+    if objective_norm == "auto":
+        return "quality" if ste_key is not None else "dispersion"
+    if objective_norm == "quality" and ste_key is None:
+        raise ValueError("objective='quality' requires a valid ste_col or auto-detected standard-error column.")
+    if objective_norm not in {"dispersion", "quality"}:
+        raise ValueError("objective must be one of {'auto', 'dispersion', 'quality'}.")
+    return objective_norm
+
+
+def _get_second_param_info(
+    *,
+    BKT_scaling: bool,
+    BKT_scaling_v2: bool,
+    nu_bounds: Tuple[float, float],
+    a_bounds: Tuple[float, float],
+    b_bounds: Tuple[float, float],
+) -> Tuple[str, Tuple[float, float]]:
+    if BKT_scaling_v2:
+        return "b", b_bounds
+    if BKT_scaling:
+        return "a", a_bounds
+    return "nu", nu_bounds
+
+
+def _vector_to_details(
+    vec: np.ndarray,
+    *,
+    evaluate: Callable[[float, float, Optional[float], Optional[float]], Dict[str, float]],
+    BKT_scaling: bool,
+    BKT_scaling_v2: bool,
+) -> Dict[str, float]:
+    if BKT_scaling_v2:
+        return evaluate(float(vec[0]), 1.0, None, float(vec[1]))
+    if BKT_scaling:
+        return evaluate(float(vec[0]), 1.0, float(vec[1]), None)
+    return evaluate(float(vec[0]), float(vec[1]), None, None)
+
+
+def _objective_from_vector(
+    vec: np.ndarray,
+    *,
+    evaluate: Callable[[float, float, Optional[float], Optional[float]], Dict[str, float]],
+    BKT_scaling: bool,
+    BKT_scaling_v2: bool,
+    use_statistic: bool = False,
+) -> float:
+    details = _vector_to_details(vec, evaluate=evaluate, BKT_scaling=BKT_scaling, BKT_scaling_v2=BKT_scaling_v2)
+    value = details["stat_total"] if use_statistic else details["objective"]
+    if not np.isfinite(value):
+        return 1e300
+    return float(value)
+
+
+def _fit_with_scipy(
+    *,
+    evaluate: Callable[[float, float, Optional[float], Optional[float]], Dict[str, float]],
+    x_c_bounds: Tuple[float, float],
+    second_name: str,
+    second_bounds: Tuple[float, float],
+    BKT_scaling: bool,
+    BKT_scaling_v2: bool,
+    seed: Optional[int],
+    n_starts: int,
+    n_iters_local: int,
+    global_search: bool = True,
+    x0: Optional[Tuple[float, float]] = None,
+) -> Dict[str, float]:
+    bounds = [x_c_bounds, second_bounds]
+
+    def objective(vec: np.ndarray) -> float:
+        return _objective_from_vector(
+            np.asarray(vec, dtype=float),
+            evaluate=evaluate,
+            BKT_scaling=BKT_scaling,
+            BKT_scaling_v2=BKT_scaling_v2,
+            use_statistic=False,
+        )
+
+    result_de = None
+    if global_search:
+        popsize = max(6, min(20, n_starts // 4 if n_starts > 0 else 8))
+        maxiter = max(8, min(80, n_starts))
+        result_de = spo.differential_evolution(
+            objective,
+            bounds=bounds,
+            seed=seed,
+            popsize=popsize,
+            maxiter=maxiter,
+            polish=False,
+            updating="deferred",
+        )
+        x0_local = np.asarray(result_de.x, dtype=float)
+    elif x0 is not None:
+        x0_local = np.asarray(x0, dtype=float)
+    else:
+        x0_local = np.asarray([
+            0.5 * (x_c_bounds[0] + x_c_bounds[1]),
+            0.5 * (second_bounds[0] + second_bounds[1]),
+        ], dtype=float)
+
+    x0_local[0] = np.clip(x0_local[0], x_c_bounds[0], x_c_bounds[1])
+    x0_local[1] = np.clip(x0_local[1], second_bounds[0], second_bounds[1])
+    result_local = spo.minimize(
+        objective,
+        x0=x0_local,
+        method="Powell",
+        bounds=bounds,
+        options={
+            "maxiter": max(20, n_iters_local),
+            "xtol": 1e-4,
+            "ftol": 1e-6,
+        },
+    )
+    if result_local.success:
+        x_best = np.asarray(result_local.x, dtype=float)
+    elif result_de is not None:
+        x_best = np.asarray(result_de.x, dtype=float)
+    else:
+        x_best = x0_local
+    details = _vector_to_details(x_best, evaluate=evaluate, BKT_scaling=BKT_scaling, BKT_scaling_v2=BKT_scaling_v2)
+    if result_local.success:
+        optimizer_success = True
+        optimizer_message = str(result_local.message)
+    elif result_de is not None:
+        optimizer_success = bool(result_de.success)
+        optimizer_message = str(result_de.message)
+    else:
+        optimizer_success = False
+        optimizer_message = str(result_local.message)
+    best = {
+        "x_c": float(x_best[0]),
+        second_name: float(x_best[1]),
+        "score": float(details["objective"]),
+        "stat_total": float(details["stat_total"]),
+        "n_terms": float(details["n_terms"]),
+        "objective_kind": details["kind"],
+        "optimizer_success": optimizer_success,
+        "optimizer_message": optimizer_message,
+    }
+    return best
+
+
 # -------------------------
 # Public API
 # -------------------------
@@ -375,6 +744,7 @@ def fit_scaling_collapse_general(
     round_L: bool = True,
     subtract_yc: bool = False,
     ste_col: Optional[str] = None,
+    objective: str = "auto",
     BKT_scaling: bool = False,
     BKT_scaling_v2: bool = False,
 
@@ -394,7 +764,7 @@ def fit_scaling_collapse_general(
     xlabel: Optional[str] = None,
     ylabel: Optional[str] = None,
     title: Optional[str] = None,
-) -> Tuple[Dict[str, float], pd.DataFrame, Tuple[object, object]]:
+) -> Tuple[Dict[str, object], pd.DataFrame, Tuple[object, object]]:
     """
     General scaling collapse for y(x,L) with the ansatz:
         y ≈ f( (x - x_c) L^{1/nu} )
@@ -403,16 +773,19 @@ def fit_scaling_collapse_general(
     If BKT_scaling_v2=True:
         y ≈ f( exp(-1/sqrt(|x-x_c|)) L^{1/b} ), using only data with x < x_c.
 
-    Minimizes Appendix-A style dispersion (pooled variance of curves) to estimate
-    parameters. Returns (params, collapsed_table, (fig, ax)). If make_plot=False, (fig, ax) = (None, None).
+    Minimizes either an unweighted dispersion score or, when standard errors are
+    available, a pyfssa-like weighted quality objective by default. Returns
+    (params, collapsed_table, (fig, ax)). If make_plot=False, (fig, ax) = (None, None).
 
     Args:
       data: DataFrame with the columns for x, L, y.
       x_col, L_col, y_col: Column names to use (required).
       round_L: Round L to nearest integer (recommended for code distance).
       subtract_yc: If True, score/plot f(x_scaled)=y(x_scaled)-y(0) per L.
-      ste_col: Optional standard-error column for computing pyfssa-style quality.
+      ste_col: Optional standard-error column for weighted fitting/quality.
         If None, auto-detects a column whose name contains 'ste' (case-insensitive).
+      objective: 'auto' (default), 'quality', or 'dispersion'. 'auto' uses
+        'quality' when a standard-error column is available, else 'dispersion'.
       *_bounds: Parameter bounds.
       n_starts: Random restarts for coarse search.
       n_iters_local: Local refinement iterations.
@@ -430,6 +803,7 @@ def fit_scaling_collapse_general(
     if BKT_scaling and BKT_scaling_v2:
         raise ValueError("BKT_scaling and BKT_scaling_v2 cannot both be True.")
     ste_source_col = _resolve_ste_column(data, ste_col)
+    objective_name = _resolve_objective_name(objective, ste_source_col)
     extras = {"ste": ste_source_col} if ste_source_col is not None else None
     s = _ensure_generic(
         data,
@@ -440,100 +814,32 @@ def fit_scaling_collapse_general(
         extra_cols=extras,
     )
 
-    rng = np.random.default_rng(seed)
-
-    # --- Coarse random search ---
-    best = None
-    for _ in range(n_starts):
-        x_c0 = _random_in_bounds(rng, *x_c_bounds)
-        if BKT_scaling_v2:
-            b0 = _random_in_bounds(rng, *b_bounds)
-            score0 = _collapse_score(
-                s, x_c0, nu=1.0, subtract_yc=subtract_yc, BKT_scaling_v2=True, b=b0
-            )
-            if best is None or score0 < best["score"]:
-                best = {"x_c": x_c0, "b": b0, "score": score0}
-        elif BKT_scaling:
-            a0 = _random_in_bounds(rng, *a_bounds)
-            score0 = _collapse_score(
-                s, x_c0, nu=1.0, subtract_yc=subtract_yc, BKT_scaling=True, a=a0
-            )
-            if best is None or score0 < best["score"]:
-                best = {"x_c": x_c0, "a": a0, "score": score0}
-        else:
-            nu0  = _random_in_bounds(rng, *nu_bounds)
-            score0 = _collapse_score(s, x_c0, nu0, subtract_yc=subtract_yc)
-            if best is None or score0 < best["score"]:
-                best = {"x_c": x_c0, "nu": nu0, "score": score0}
-
-    if best is None:
-        raise ValueError("Failed to generate any starting points for collapse search.")
-
-    # --- Simple local refinement (pattern search / shrink steps) ---
-    if BKT_scaling_v2:
-        steps = {
-            "x_c": 0.25 * (x_c_bounds[1] - x_c_bounds[0]),
-            "b": 0.25 * (b_bounds[1] - b_bounds[0]),
-        }
-        names = ["x_c", "b"]
-    elif BKT_scaling:
-        steps = {
-            "x_c": 0.25 * (x_c_bounds[1] - x_c_bounds[0]),
-            "a": 0.25 * (a_bounds[1] - a_bounds[0]),
-        }
-        names = ["x_c", "a"]
-    else:
-        steps = {
-            "x_c":  0.25 * (x_c_bounds[1] - x_c_bounds[0]),
-            "nu":   0.25 * (nu_bounds[1]  - nu_bounds[0]),
-        }
-        names = ["x_c","nu"]
-    for _ in range(n_iters_local):
-        improved = False
-        for name in names:
-            for direction in (+1, -1):
-                trial = best.copy()
-                step = steps[name] * direction
-                if name == "x_c":
-                    lo, hi = x_c_bounds
-                elif name == "b":
-                    lo, hi = b_bounds
-                elif name == "a":
-                    lo, hi = a_bounds
-                else:
-                    lo, hi = nu_bounds
-                trial[name] = np.clip(trial[name] + step, lo, hi)
-                if BKT_scaling_v2:
-                    score = _collapse_score(
-                        s,
-                        trial["x_c"],
-                        nu=1.0,
-                        subtract_yc=subtract_yc,
-                        BKT_scaling_v2=True,
-                        b=trial["b"],
-                    )
-                elif BKT_scaling:
-                    score = _collapse_score(
-                        s,
-                        trial["x_c"],
-                        nu=1.0,
-                        subtract_yc=subtract_yc,
-                        BKT_scaling=True,
-                        a=trial["a"],
-                    )
-                else:
-                    score = _collapse_score(s, trial["x_c"], trial["nu"], subtract_yc=subtract_yc)
-                if score + 1e-14 < best["score"]:
-                    trial["score"] = score
-                    best = trial
-                    improved = True
-        # Shrink steps if no improvement this sweep
-        if not improved:
-            for k in steps:
-                steps[k] *= 0.6
-            # terminate when steps are tiny
-            if max(steps.values()) < 1e-8:
-                break
+    evaluate = _make_objective_evaluator(
+        s,
+        objective=objective_name,
+        ste_key="ste" if "ste" in s.columns else None,
+        subtract_yc=subtract_yc,
+        BKT_scaling=BKT_scaling,
+        BKT_scaling_v2=BKT_scaling_v2,
+    )
+    second_name, second_bounds = _get_second_param_info(
+        BKT_scaling=BKT_scaling,
+        BKT_scaling_v2=BKT_scaling_v2,
+        nu_bounds=nu_bounds,
+        a_bounds=a_bounds,
+        b_bounds=b_bounds,
+    )
+    best = _fit_with_scipy(
+        evaluate=evaluate,
+        x_c_bounds=x_c_bounds,
+        second_name=second_name,
+        second_bounds=second_bounds,
+        BKT_scaling=BKT_scaling,
+        BKT_scaling_v2=BKT_scaling_v2,
+        seed=seed,
+        n_starts=n_starts,
+        n_iters_local=n_iters_local,
+    )
 
     # Final collapsed coordinates for plotting
     if BKT_scaling_v2:
@@ -594,14 +900,14 @@ def fit_scaling_collapse_general(
         fig, ax = plt.subplots(figsize=(7.5, 5.0))
         L_vals = sorted(int(v) for v in collapsed["L"].unique())
         cmap = plt.get_cmap("viridis", len(L_vals))
-        has_errors = ste_col is not None and "ste" in collapsed.columns
+        has_errors = "ste" in collapsed.columns
         for i, L in enumerate(L_vals):
             g = collapsed[collapsed["L"] == L].sort_values("x_scaled")
             ax.scatter(
                 g["x_scaled"].to_numpy(), g["y"].to_numpy(),
                 s=18,
                 color=cmap(i),
-                label=f"L={L}",
+                label=rf"$L={L}$",
                 edgecolors="none"
             )
             if has_errors:
@@ -626,7 +932,7 @@ def fit_scaling_collapse_general(
             ax.set_xlim(float(collapsed["x_scaled"].min()), float(collapsed["x_scaled"].max()))
             ax.set_ylim(float(collapsed["y"].min()), float(collapsed["y"].max()))
             ax.margins(0)
-        ax.legend(title="L", ncols=2, fontsize="small")
+        ax.legend(ncols=2, fontsize="small")
         fig.tight_layout()
     else:
         fig, ax = (None, None)
@@ -637,21 +943,6 @@ def fit_scaling_collapse_general(
         params = {"x_c": float(best["x_c"]), "a": float(best["a"]), "score": float(best["score"])}
     else:
         params = {"x_c": float(best["x_c"]), "nu": float(best["nu"]), "score": float(best["score"])}
-
-    if "ste" in s.columns:
-        quality = _collapse_quality(
-            s,
-            best["x_c"],
-            best.get("nu", 1.0),
-            ste_key="ste",
-            subtract_yc=subtract_yc,
-            BKT_scaling=BKT_scaling,
-            a=best.get("a"),
-            BKT_scaling_v2=BKT_scaling_v2,
-            b=best.get("b"),
-        )
-        if np.isfinite(quality):
-            params["quality"] = float(quality)
     return params, collapsed, (fig, ax)
 
 
@@ -662,59 +953,135 @@ def bootstrap_confints(
     L_col: str,
     y_col: str,
     round_L: bool = True,
+    ste_col: Optional[str] = None,
+    objective: str = "auto",
+    subtract_yc: bool = False,
+    BKT_scaling: bool = False,
+    BKT_scaling_v2: bool = False,
     n_boot: int = 200,
     seed: Optional[int] = 0,
     # Fit hyperparams (kept modest to make bootstrapping tractable)
     x_c_bounds: Tuple[float, float] = (0.01, 0.20),
     nu_bounds: Tuple[float, float] = (0.1, 10.0),
+    a_bounds: Tuple[float, float] = (0.01, 100.0),
+    b_bounds: Tuple[float, float] = (0.1, 10.0),
     n_starts: int = 16,
     n_iters_local: int = 80,
+    bootstrap_global_search: bool = False,
 ) -> Tuple[pd.DataFrame, Dict[str, Tuple[float, float, float]]]:
     """
-    Curve-wise bootstrap:
-      - Sample the unique 'L' values with replacement.
-      - For each sampled curve, sample its rows with replacement.
+    Parametric bootstrap using the reported standard errors:
+      - Keep x, L, and ste fixed.
+      - Draw y* = y + Normal(0, ste) independently at each point.
       - Refit to get a bootstrap draw of parameters.
     Returns:
       (samples_df, summary)
-        samples_df: one row per bootstrap draw with columns x_c, nu
+        samples_df: one row per bootstrap draw with fitted parameter columns
         summary: {param: (median, ci95_lo, ci95_hi)}
     """
-    s = _ensure_generic(data, x_col=x_col, L_col=L_col, y_col=y_col, round_L=round_L)
+    ste_source_col = _resolve_ste_column(data, ste_col)
+    if ste_source_col is None:
+        raise ValueError("Parametric bootstrap requires ste_col or an auto-detected standard-error column.")
+    extras = {"ste": ste_source_col}
+    s = _ensure_generic(
+        data,
+        x_col=x_col,
+        L_col=L_col,
+        y_col=y_col,
+        round_L=round_L,
+        extra_cols=extras,
+    )
     rng = np.random.default_rng(seed)
-
-    unique_L = sorted(s["L"].unique())
     samples = []
+    objective_name = _resolve_objective_name(objective, "ste")
+    evaluate_base = _make_objective_evaluator(
+        s,
+        objective=objective_name,
+        ste_key="ste",
+        subtract_yc=subtract_yc,
+        BKT_scaling=BKT_scaling,
+        BKT_scaling_v2=BKT_scaling_v2,
+    )
+    second_name, second_bounds = _get_second_param_info(
+        BKT_scaling=BKT_scaling,
+        BKT_scaling_v2=BKT_scaling_v2,
+        nu_bounds=nu_bounds,
+        a_bounds=a_bounds,
+        b_bounds=b_bounds,
+    )
+    base_best = _fit_with_scipy(
+        evaluate=evaluate_base,
+        x_c_bounds=x_c_bounds,
+        second_name=second_name,
+        second_bounds=second_bounds,
+        BKT_scaling=BKT_scaling,
+        BKT_scaling_v2=BKT_scaling_v2,
+        seed=seed,
+        n_starts=n_starts,
+        n_iters_local=n_iters_local,
+        global_search=True,
+        x0=None,
+    )
+    current_x0 = (float(base_best["x_c"]), float(base_best[second_name]))
 
     for _ in range(n_boot):
-        L_sample = rng.choice(unique_L, size=len(unique_L), replace=True)
-        parts = []
-        for L in L_sample:
-            g = s[s["L"] == L]
-            idx = rng.integers(0, len(g), size=len(g))
-            parts.append(g.iloc[idx])
-        sb = pd.concat(parts, ignore_index=True)
-
-        params, _, _ = fit_scaling_collapse_general(
-            sb,
-            x_col="x", L_col="L", y_col="y", round_L=False,
-            x_c_bounds=x_c_bounds, nu_bounds=nu_bounds,
-            n_starts=n_starts, n_iters_local=n_iters_local,
-            seed=int(rng.integers(0, 2**31 - 1)),
-            make_plot=False
+        sb = s.copy()
+        sb["y"] = sb["y"].to_numpy(dtype=float) + rng.normal(
+            loc=0.0,
+            scale=sb["ste"].to_numpy(dtype=float),
+            size=len(sb),
         )
+
+        evaluate_boot = _make_objective_evaluator(
+            sb,
+            objective=objective_name,
+            ste_key="ste",
+            subtract_yc=subtract_yc,
+            BKT_scaling=BKT_scaling,
+            BKT_scaling_v2=BKT_scaling_v2,
+        )
+        best = _fit_with_scipy(
+            evaluate=evaluate_boot,
+            x_c_bounds=x_c_bounds,
+            second_name=second_name,
+            second_bounds=second_bounds,
+            BKT_scaling=BKT_scaling,
+            BKT_scaling_v2=BKT_scaling_v2,
+            seed=int(rng.integers(0, 2**31 - 1)),
+            n_starts=n_starts,
+            n_iters_local=n_iters_local,
+            global_search=bootstrap_global_search,
+            x0=current_x0,
+        )
+        current_x0 = (float(best["x_c"]), float(best[second_name]))
+        params = {
+            "x_c": float(best["x_c"]),
+            second_name: float(best[second_name]),
+            "score": float(best["score"]),
+            "objective": objective_name,
+        }
+        if np.isfinite(best.get("stat_total", np.nan)):
+            params["stat_total"] = float(best["stat_total"])
+        if np.isfinite(best.get("n_terms", np.nan)):
+            params["n_terms"] = float(best["n_terms"])
         samples.append(params)
 
     samp_df = pd.DataFrame(samples)
 
     summary: Dict[str, Tuple[float, float, float]] = {}
-    for k in ["x_c","nu"]:
+    if BKT_scaling_v2:
+        param_names = ["x_c", "b"]
+    elif BKT_scaling:
+        param_names = ["x_c", "a"]
+    else:
+        param_names = ["x_c", "nu"]
+    for k in param_names:
         med = float(samp_df[k].median())
         lo  = float(samp_df[k].quantile(0.025))
         hi  = float(samp_df[k].quantile(0.975))
         summary[k] = (med, lo, hi)
 
-    return summary
+    return samp_df, summary
 
 
 def plot_raw_curves(
@@ -736,7 +1103,8 @@ def plot_raw_curves(
     If ste_col is provided, error bars with that standard error are drawn.
     If line is True, plot with lines instead of scatter points.
     """
-    extras = {"ste": ste_col} if ste_col is not None else None
+    ste_source_col = _resolve_ste_column(data, ste_col)
+    extras = {"ste": ste_source_col} if ste_source_col is not None else None
     s = _ensure_generic(
         data,
         x_col=x_col,
@@ -749,7 +1117,7 @@ def plot_raw_curves(
     fig, ax = plt.subplots(figsize=(7.5, 5.0))
     L_vals = sorted(int(v) for v in s["L"].unique())
     cmap = plt.get_cmap("viridis", max(len(L_vals), 1))
-    has_errors = ste_col is not None and "ste" in s
+    has_errors = "ste" in s
 
     for i, L in enumerate(L_vals):
         g = s[s["L"] == L].sort_values("x")
@@ -758,7 +1126,7 @@ def plot_raw_curves(
                 g["x"].to_numpy(),
                 g["y"].to_numpy(),
                 color=cmap(i),
-                label=f"L={L}",
+                label=rf"$L={L}$",
             )
         else:
             ax.scatter(
@@ -766,7 +1134,7 @@ def plot_raw_curves(
                 g["y"].to_numpy(),
                 s=18,
                 color=cmap(i),
-                label=f"L={L}",
+                label=rf"$L={L}$",
                 edgecolors="none",
             )
         if has_errors:
@@ -795,7 +1163,7 @@ def plot_raw_curves(
     ax.set_ylabel(ylabel)
     ax.set_title(title)
     ax.grid(True, which="both", linestyle="--", alpha=0.4)
-    ax.legend(title="L", ncols=2, fontsize="small")
+    ax.legend(ncols=2, fontsize="small")
     fig.tight_layout()
     return fig, ax
 
@@ -808,6 +1176,8 @@ def pairwise_fit(
     y_col: str,
     round_L: bool = True,
     subtract_yc: bool = False,
+    ste_col: Optional[str] = None,
+    objective: str = "auto",
     BKT_scaling: bool = False,
     BKT_scaling_v2: bool = False,
     make_plot: bool = True,
@@ -838,7 +1208,16 @@ def pairwise_fit(
     """
     if BKT_scaling and BKT_scaling_v2:
         raise ValueError("BKT_scaling and BKT_scaling_v2 cannot both be True.")
-    s = _ensure_generic(data, x_col=x_col, L_col=L_col, y_col=y_col, round_L=round_L)
+    ste_source_col = _resolve_ste_column(data, ste_col)
+    extras = {"ste": ste_source_col} if ste_source_col is not None else None
+    s = _ensure_generic(
+        data,
+        x_col=x_col,
+        L_col=L_col,
+        y_col=y_col,
+        round_L=round_L,
+        extra_cols=extras,
+    )
     unique_L = sorted(int(v) for v in s["L"].unique())
 
     rows = []
@@ -852,6 +1231,8 @@ def pairwise_fit(
                 y_col="y",
                 round_L=False,
                 subtract_yc=subtract_yc,
+                ste_col="ste" if "ste" in pair.columns else None,
+                objective=objective,
                 BKT_scaling=BKT_scaling,
                 BKT_scaling_v2=BKT_scaling_v2,
                 make_plot=False,
