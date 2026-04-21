@@ -1188,6 +1188,7 @@ def pairwise_fit(
     n_starts: int = 64,
     n_iters_local: int = 200,
     seed: Optional[int] = 0,
+    fix_ratio: Optional[float] = None,
     inverse_L_geom_xaxis: bool = True,
     xlabel: Optional[str] = None,
     nu_ylabel: Optional[str] = None,
@@ -1198,6 +1199,8 @@ def pairwise_fit(
 ) -> Tuple[pd.DataFrame, Dict[str, Tuple[float, float]], Tuple[object, object], Tuple[object, object]]:
     """
     Pairwise scaling collapse across all (L1, L2) pairs.
+    If fix_ratio is not None, only pairs satisfying L2 / L1 == fix_ratio up to
+    an absolute tolerance of 1e-6 are included.
     Returns (results_df, extrema, (fig_nu, ax_nu), (fig_xc, ax_xc)).
     results_df columns: L1, L2, L_geom, nu, x_c, score (or a, x_c, score for BKT scaling,
     or b, x_c, score for BKT_scaling_v2, which fits only data with x < x_c).
@@ -1208,6 +1211,8 @@ def pairwise_fit(
     """
     if BKT_scaling and BKT_scaling_v2:
         raise ValueError("BKT_scaling and BKT_scaling_v2 cannot both be True.")
+    if fix_ratio is not None and fix_ratio <= 0:
+        raise ValueError("fix_ratio must be positive when provided.")
     ste_source_col = _resolve_ste_column(data, ste_col)
     extras = {"ste": ste_source_col} if ste_source_col is not None else None
     s = _ensure_generic(
@@ -1223,6 +1228,10 @@ def pairwise_fit(
     rows = []
     for i, L1 in enumerate(unique_L):
         for L2 in unique_L[i + 1:]:
+            if fix_ratio is not None and not np.isclose(
+                L2 / L1, fix_ratio, atol=1e-6, rtol=0.0
+            ):
+                continue
             pair = s[s["L"].isin([L1, L2])]
             params, _, _ = fit_scaling_collapse_general(
                 pair,
